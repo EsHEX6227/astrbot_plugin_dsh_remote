@@ -84,7 +84,7 @@ def _forbidden_roots() -> tuple[str, ...]:
     "dsh_remote",
     "EsHEX6227",
     "从 QQ 遥控本机 DeepSeek Harness 执行任务：/dsh 任务，默认工作区受限，--full 单次放行",
-    "1.1.0",
+    "1.2.0",
 )
 class DshRemote(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -107,6 +107,12 @@ class DshRemote(Star):
         self._overlays: dict[bool, Path] = {}
 
         self._ensure_overlays()
+        if self._cfg_str("control_mode", "persona").lower() == "rule" and self.context is not None:
+            for name in ("dsh_delegate", "dsh_send_file", "dsh_find_file", "dsh_status", "dsh_stop"):
+                try:
+                    self.context.deactivate_llm_tool(name)
+                except Exception:  # noqa: BLE001
+                    pass
 
     # ---------------- config helpers ----------------
 
@@ -276,6 +282,8 @@ class DshRemote(Star):
         mode = self._cfg_str("nlp_mode", "auto").lower()
         if mode not in ("auto", "all"):
             return
+        if self._cfg_str("control_mode", "persona").lower() != "rule":
+            return
         text = (event.get_message_str() or "").strip()
         if not text or text.startswith(("/", "／")):
             return
@@ -385,6 +393,170 @@ class DshRemote(Star):
             )
         return "\n".join(lines)
 
+    # ---------------- persona tools ----------------
+
+    def _tool_event_ok(self, event) -> bool:
+        allowed = self._allowed_ids()
+        sender = str(event.get_sender_id() or "")
+        if not allowed or sender not in allowed:
+            return False
+        return self._group_allowed(event)
+
+    @filter.llm_tool(name="dsh_delegate")
+    async def dsh_delegate(self, event, task_brief: str, full: bool = False) -> str:
+        """把一份已经改写好的任务工单交给本机 DSH 执行（异步，会回执任务号）。
+
+        Args:
+            task_brief(string): 重写后的完整工单：目标、背景、具体动作、涉及路径、约束、验收标准。
+            full(boolean): 是否本次放行全盘权限（默认 false，只能写工作区）。
+        """
+        if not self._tool_event_ok(event):
+            return "没有权限调用这个工具。"
+        brief = (task_brief or "").strip()
+        if not brief:
+            return "task_brief 为空：先把它写成可独立执行的工单再调用。"
+        if full and not self._cfg_bool("allow_full_access", True):
+            return "全盘放行被配置关闭，只能在工作区里跑。"
+        umo = event.unified_msg_origin
+        sender = str(event.get_sender_id() or "")
+        problem = self._precheck(umo, sender)
+        if problem:
+            return problem
+        workspace = self._workspace()
+        if workspace is None:
+            return "还没设置工作区：让主人发 `/dsh workspace <目录>` 后再派任务。"
+
+        self._last_start[sender] = time.time()
+        self._usage.setdefault(sender, deque()).append(time.time())
+        tid = time.strftime("%H%M%S")
+        job = asyncio.create_task(self._run(umo, sender, brief, full, "tool", False, tid))
+        self._tasks.add(job)
+        job.add_done_callback(self._tasks.discard)
+        flag = "（全盘放行）" if full else ""
+        return (
+            f"已提交 #{tid}{flag}。工作区：{workspace}。"
+            "DSH 在后台执行，进度和结果会异步发到这个会话；现在只回执一句，不要编造结果。"
+        )
+
+    @filter.llm_tool(name="dsh_send_file")
+    async def dsh_send_file(self, event, path: str) -> str:
+        """把本机一个文件作为附件发到当前 QQ 会话。
+
+        Args:
+            path(string): 文件路径；相对路径按工作区解析。
+        """
+        if not self._tool_event_ok(event):
+            return "没有权限调用这个工具。"
+        umo = event.unified_msg_origin
+        target = Path(str(path or "").strip()).expanduser()
+        if target and not target.is_absolute():
+            workspace = self._workspace()
+            if workspace is not None:
+                target = workspace / target
+        try:
+            resolved = target.resolve()
+        except OSError:
+            resolved = target
+        if not resolved.is_file():
+            return f"文件不存在：{resolved}"
+        try:
+            size = resolved.stat().st_size
+        except OSError:
+            size = 0
+        if size > 100 * 1024 * 1024:
+            return f"文件太大（{nlp_route.format_size(size)}），未发送：{resolved}"
+        sent = await self._send_file(umo, resolved)
+        if not sent:
+            return f"发送失败，文件路径：{resolved}"
+        return f"已发送 {resolved.name}（{nlp_route.format_size(size)}）。"
+
+    @filter.llm_tool(name="dsh_find_file")
+    async def dsh_find_file(self, event, query: str) -> str:
+        """按文件名搜索本机文件，返回候选路径与大小。
+
+        Args:
+            query(string): 文件名或文件名片段。
+        """
+        if not self._tool_event_ok(event):
+            return "没有权限调用这个工具。"
+        hits = nlp_route.search_files(str(query or ""), self._file_roots())
+        if not hits:
+            return f"没找到「{query}」。"
+        lines = [f"找到 {len(hits)} 个："]
+        for hit in hits[:6]:
+            try:
+                size = nlp_route.format_size(hit.stat().st_size)
+            except OSError:
+                size = "?"
+            lines.append(f"{hit}（{size}）")
+        return "\n".join(lines)
+
+    @filter.llm_tool(name="dsh_status")
+    async def dsh_status(self, event) -> str:
+        """查看当前 DSH 会话、工作区与运行状态。
+
+        Args:
+        """
+        if not self._tool_event_ok(event):
+            return "没有权限调用这个工具。"
+        return self._status_text(event.unified_msg_origin)
+
+    @filter.llm_tool(name="dsh_stop")
+    async def dsh_stop(self, event) -> str:
+        """终止当前正在跑的 DSH 任务。
+
+        Args:
+        """
+        if not self._tool_event_ok(event):
+            return "没有权限调用这个工具。"
+        umo = event.unified_msg_origin
+        proc = self._procs.get(umo)
+        if proc is None:
+            return "现在没有在跑的任务。"
+        self._stopped.add(umo)
+        await proc.kill()
+        return "已终止。"
+
+    def _persona_guidance(self) -> str:
+        return (
+            "[DSH 远程执行]\n"
+            "你可以调用工具操控本机 DeepSeek Harness（DSH），真正动手的是它。\n"
+            "- 闲聊、情绪、评价：不要调用任何工具，照常聊天。\n"
+            "- 发文件用 dsh_send_file；找文件用 dsh_find_file。\n"
+            "- 其它要动电脑的事：先把用户的话重写成工单再 dsh_delegate。"
+            "工单必须包含目标、背景/现状、具体动作、涉及路径、约束、验收标准；"
+            "不要原样转述“帮我看看”，要写成陌生人也能照做的说明。\n"
+            "- dsh_delegate 只回执任务号，结果会异步发回；不要假装已经完成，也不要编造结果。\n"
+            "- 运行中可用 dsh_status 查看，要停用 dsh_stop。"
+        )
+
+    @filter.on_llm_request()
+    async def on_llm_request(self, event, req) -> None:
+        if self._cfg_str("control_mode", "persona").lower() != "persona":
+            return
+        if not self._tool_event_ok(event):
+            return
+        try:
+            self._inject_tail(req, self._persona_guidance())
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(f"[dsh_remote] 注入工具说明失败: {exc}")
+
+    @staticmethod
+    def _inject_tail(req, text: str) -> None:
+        parts = getattr(req, "extra_user_content_parts", None)
+        if parts is None:
+            req.system_prompt = (getattr(req, "system_prompt", "") or "") + "\n" + text
+            return
+        try:
+            from astrbot.core.agent.message import TextPart
+
+            try:
+                parts.append(TextPart(text=text).mark_as_temp())
+            except AttributeError:
+                parts.append(TextPart(text=text))
+        except Exception:  # noqa: BLE001
+            parts.append({"type": "text", "text": text})
+
     # ---------------- guards ----------------
 
     def _group_allowed(self, event: AstrMessageEvent) -> bool:
@@ -440,10 +612,17 @@ class DshRemote(Star):
         job.add_done_callback(self._tasks.discard)
 
     async def _run(
-        self, umo: str, sender: str, task: str, full: bool, origin: str = "cmd"
+        self,
+        umo: str,
+        sender: str,
+        task: str,
+        full: bool,
+        origin: str = "cmd",
+        ack: bool = True,
+        tid: str | None = None,
     ) -> None:
         started = time.time()
-        tid = time.strftime("%H%M%S")
+        tid = tid or time.strftime("%H%M%S")
         workspace = self._workspace()
         if workspace is None:
             await self._send(umo, "工作区无效了，重新 `/dsh workspace <目录>` 一下。")
@@ -465,7 +644,7 @@ class DshRemote(Star):
         try:
             session = self.state.session_for(self._session_key(umo, full))
             short = qq_format.short_session(session.get("sessionId") if session else None)
-            if self._cfg_bool("ack", True):
+            if ack and self._cfg_bool("ack", True):
                 head = "🧠 不是基础文件操作，交给 DSH" if origin == "nl" else "🛰 收到，交给 DSH 了"
                 if full:
                     await self._send(

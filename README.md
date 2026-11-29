@@ -70,7 +70,31 @@ AstrBot 后台 → 插件 → 安装，搜索 `astrbot_plugin_dsh_remote`。
 | `/dsh log` | 最近一次长输出的文件路径 |
 | `/dsh help` | 说明 |
 
-## 自然语言
+## 两种控制方式
+
+`control_mode` 决定“谁来判断这句话要不要干活、以及怎么转述给 DSH”。
+
+### persona（默认，推荐）：郁洁代述
+
+消息先进郁洁的人格会话，她先理解、判断难度，再把任务**重写**成工单，通过工具交给 DSH：
+
+| 工具 | 用途 |
+|---|---|
+| `dsh_delegate(task_brief, full)` | 提交工单（目标、背景、动作、路径、约束、验收） |
+| `dsh_send_file(path)` | 发文件 |
+| `dsh_find_file(query)` | 找文件 |
+| `dsh_status()` / `dsh_stop()` | 查看 / 终止 |
+
+- 闲聊、情绪、评价：她不动工具，照常聊。
+- 发文件 / 找文件：她直接调对应工具，不占用 DSH。
+- 其余任务：她重写工单后再 `dsh_delegate`，只回执任务号，结果异步发回。
+- 工具规则由插件在每次请求末尾临时注入，不改你的人格提示词，也不破坏前缀缓存。
+
+适合给 Agent 操控单独开一个会话 + 一个专用工作区，让她的上下文只装这件事。
+
+### rule：插件规则分流
+
+插件不经过大模型，用关键词/路径/常识直接分流：
 
 不必每次都打 `/dsh`。在私聊里直接说人话，插件会先做一次**不用模型的难度判断**：
 
@@ -117,7 +141,8 @@ AstrBot 后台 → 插件 → 安装，搜索 `astrbot_plugin_dsh_remote`。
 |---|---|---|
 | `allowed_user_ids` | `[]` | **必填**，允许下指令的 QQ 号 |
 | `workspace` | `""` | DSH 工作区；留空则用 `/dsh workspace` 设置 |
-| `nlp_mode` | `auto` | `off` / `auto` / `all`，自然语言接管程度 |
+| `control_mode` | `persona` | `persona` 人格代述 / `rule` 插件规则分流 |
+| `nlp_mode` | `auto` | 仅 `rule` 模式：`off` / `auto` / `all` |
 | `nlp_scope` | `private` | `private` 只私聊；`all` 群里也生效 |
 | `file_search_roots` | `[]` | 找文件范围；`{workspace}` 代表工作区 |
 | `heartbeat_sec` | `90` | 长任务心跳间隔 |

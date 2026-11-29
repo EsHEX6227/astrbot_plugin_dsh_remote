@@ -30,8 +30,15 @@
     "default": "",
     "hint": "留空则首次使用会用 /dsh workspace 设置；也可直接填。DSH 只能写这个目录。"
   },
+  "control_mode": {
+    "description": "控制方式",
+    "type": "string",
+    "default": "persona",
+    "options": ["persona", "rule"],
+    "hint": "persona = 郁洁先分析、把话重写成工单，再调用工具交给 DSH（推荐，能带上人格与上下文）；rule = 插件用关键词规则直接分流。"
+  },
   "nlp_mode": {
-    "description": "自然语言模式",
+    "description": "规则模式的自然语言范围（仅 control_mode=rule 时生效）",
     "type": "string",
     "default": "auto",
     "options": ["off", "auto", "all"],

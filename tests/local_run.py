@@ -79,6 +79,7 @@ async def main_async() -> int:
             "progress": False,
             "allowed_user_ids": [owner],
             "nlp_mode": "auto",
+            "control_mode": "rule",
         },
     )
     sent: list[str] = []
@@ -181,6 +182,35 @@ async def main_async() -> int:
     await bridge.on_natural_message(FakeEvent("帮我数一下这个目录有几个文件", sender=owner))
     await wait_idle()
     checks.append(("nl task to dsh", any("完成" in m for m in take())))
+
+    # persona mode must leave natural messages to the LLM instead of swallowing them
+    bridge.cfg["control_mode"] = "persona"
+    passthrough = FakeEvent("帮我数一下这个目录有几个文件", sender=owner)
+    await bridge.on_natural_message(passthrough)
+    checks.append(("persona passes to llm", not passthrough.stopped))
+    bridge.cfg["control_mode"] = "rule"
+
+    # ---- persona tools ----
+    receipt = await bridge.dsh_delegate(
+        FakeEvent("", sender=owner), "统计这个目录里有多少个文件，并列出文件名"
+    )
+    await wait_idle()
+    checks.append(("tool delegate", receipt.startswith("已提交") and any("完成" in m for m in take())))
+
+    found = await bridge.dsh_find_file(FakeEvent("", sender=owner), "probe")
+    checks.append(("tool find file", "probe.txt" in found))
+
+    files_sent.clear()
+    sent_result = await bridge.dsh_send_file(FakeEvent("", sender=owner), str(probe))
+    checks.append(
+        ("tool send file", "已发送" in sent_result and any(p.name == "probe.txt" for p in files_sent))
+    )
+
+    status_text = await bridge.dsh_status(FakeEvent("", sender=owner))
+    checks.append(("tool status", "工作区" in status_text))
+
+    denied = await bridge.dsh_delegate(FakeEvent("", sender="123456"), "随便干点什么")
+    checks.append(("tool deny", "没有权限" in denied))
 
     for name, ok in checks:
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
