@@ -1,0 +1,677 @@
+"""DSH 远程控制 · AstrBot 插件
+
+QQ 里发 `/dsh <任务>`，插件用 `dsh --profile headless --json` 在本机跑一次
+DeepSeek Harness，把进度和结果发回同一个 QQ 会话。
+
+- 默认只能写工作区（`workspace-write`），`/dsh --full` 单次放行全盘；
+- 每条 QQ 会话映射一条 DSH 会话，可连续追问；
+- 长任务可 `/dsh stop`，超时自动杀进程树，插件重载时 `terminate()` 清理。
+
+只依赖 Python 标准库与本机已安装的 DSH CLI，不需要额外 pip 依赖。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import time
+from collections import deque
+from pathlib import Path
+
+from astrbot.api import logger
+from astrbot.api.event import AstrMessageEvent, filter
+from astrbot.api.message_components import File as FileComponent
+from astrbot.api.star import Context, Star, register
+from astrbot.core.message.message_event_result import MessageChain
+from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
+
+from . import dsh_commands, dsh_env, dsh_runner, dsh_state, qq_format
+
+PLUGIN_ID = "astrbot_plugin_dsh_remote"
+
+TRIGGER_REGEX = r"(?i)^[\/／]?\s*dsh(?:\s+([\s\S]*))?$"
+TRIGGER_REGEX_PATTERN = re.compile(TRIGGER_REGEX)
+
+DEFAULT_PROMPT = (
+    "[Remote task from a QQ chat]\n"
+    "Execute it directly. Your final answer is forwarded to QQ verbatim, so use plain "
+    "Chinese text: no Markdown tables, headings or code fences, conclusion first, "
+    "under 600 characters.\n"
+    "If a write outside the workspace is denied by the sandbox, do not request "
+    "escalation; just say it needs `/dsh --full`.\n"
+    "Task: {task}"
+)
+
+HELP_TEXT = """🛰 DSH 远程控制
+/dsh <任务>        在当前会话执行（默认只能写工作区）
+/dsh --full <任务> 本次放行全盘权限（会记审计）
+/dsh new [任务]    丢掉当前会话，开新的
+/dsh status        看会话、工作区、是否在跑
+/dsh stop          终止正在跑的任务
+/dsh workspace     看工作区；带路径则切换
+/dsh log           最近一次长输出的文件路径
+/dsh help          这份说明"""
+
+
+def _forbidden_roots() -> tuple[str, ...]:
+    if os.name == "nt":
+        return (
+            "c:\\windows",
+            "c:\\program files",
+            "c:\\program files (x86)",
+            "c:\\programdata",
+            "c:\\system volume information",
+        )
+    return (
+        "/bin",
+        "/boot",
+        "/dev",
+        "/etc",
+        "/proc",
+        "/sbin",
+        "/sys",
+        "/usr",
+        "/var/lib",
+    )
+
+
+@register(
+    "dsh_remote",
+    "EsHEX6227",
+    "从 QQ 遥控本机 DeepSeek Harness 执行任务：/dsh 任务，默认工作区受限，--full 单次放行",
+    "1.0.0",
+)
+class DshRemote(Star):
+    def __init__(self, context: Context, config: dict | None = None):
+        super().__init__(context)
+        self.cfg: dict = dict(config or {})
+        self.data_dir = Path(get_astrbot_plugin_data_path()) / PLUGIN_ID
+        self.out_dir = self.data_dir / "out"
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self.state = dsh_state.StateStore(self.data_dir / "state.json")
+
+        self._runs: dict[str, dict] = {}
+        self._procs: dict[str, dsh_runner.DshProcess] = {}
+        self._tasks: set[asyncio.Task] = set()
+        self._stopped: set[str] = set()
+        self._last_start: dict[str, float] = {}
+        self._usage: dict[str, deque] = {}
+        self._last_output: dict[str, Path] = {}
+        self._sem = asyncio.Semaphore(max(1, self._cfg_int("max_concurrent", 2)))
+        self._overlays: dict[bool, Path] = {}
+
+        self._ensure_overlays()
+
+    # ---------------- config helpers ----------------
+
+    def _cfg(self, key: str, default):
+        value = self.cfg.get(key, default)
+        if value is None:
+            return default
+        if isinstance(value, str) and not value.strip():
+            return default
+        return value
+
+    def _cfg_str(self, key: str, default: str = "") -> str:
+        return str(self._cfg(key, default)).strip()
+
+    def _cfg_int(self, key: str, default: int) -> int:
+        try:
+            return int(self._cfg(key, default))
+        except (TypeError, ValueError):
+            return default
+
+    def _cfg_bool(self, key: str, default: bool) -> bool:
+        value = self._cfg(key, default)
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, (int, float)):
+            return bool(value)
+        return str(value).strip().lower() in ("1", "true", "yes", "on", "是")
+
+    def _cfg_list(self, key: str, default: list[str]) -> list[str]:
+        value = self._cfg(key, default)
+        if isinstance(value, str):
+            return [part.strip() for part in value.replace("，", ",").split(",") if part.strip()]
+        if isinstance(value, (list, tuple)):
+            return [str(item).strip() for item in value if str(item).strip()]
+        return list(default)
+
+    def _allowed_ids(self) -> set[str]:
+        return set(self._cfg_list("allowed_user_ids", []))
+
+    def _dsh_home(self) -> str:
+        return self._cfg_str("dsh_home", str(Path.home() / ".dsh"))
+
+    def _workspace(self) -> Path | None:
+        raw = self.state.workspace or self._cfg_str("workspace", "")
+        if not raw:
+            return None
+        path = Path(raw).expanduser()
+        try:
+            return path if path.is_dir() else None
+        except OSError:
+            return None
+
+    # ---------------- overlays / env ----------------
+
+    def _use_saved_credentials(self) -> bool:
+        return self._cfg_str("auth_mode", "saved").lower() != "api_key"
+
+    def _ensure_overlays(self) -> None:
+        for full in (False, True):
+            name = "overlay-full.yml" if full else "overlay.yml"
+            self._overlays[full] = dsh_runner.write_overlay(
+                self.data_dir / name,
+                full=full,
+                use_saved_credentials=self._use_saved_credentials(),
+            )
+
+    def _env(self) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k != "DSH_PERMISSION_MODE"}
+        env["DSH_HOME"] = str(Path(self._dsh_home()).expanduser())
+        if not self._use_saved_credentials():
+            api_key = self._cfg_str("api_key", "")
+            if api_key:
+                env["DEEPSEEK_API_KEY"] = api_key
+        env.setdefault("PYTHONIOENCODING", "utf-8")
+        return env
+
+    def _command_paths(self) -> tuple[str | None, str | None]:
+        node = dsh_env.resolve_node(self._cfg_str("node_path", ""))
+        bin_js = dsh_env.resolve_dsh_bin(self._cfg_str("dsh_bin", ""), node)
+        return node, bin_js
+
+    def _prompt(self, task: str) -> str:
+        template = self._cfg_str("prompt_prefix", "") or DEFAULT_PROMPT
+        if "{task}" in template:
+            return template.replace("{task}", task)
+        return f"{template.rstrip()}\n\n{task}"
+
+    # ---------------- messaging ----------------
+
+    async def _send(self, umo: str, text: str) -> None:
+        if not text:
+            return
+        try:
+            await self.context.send_message(umo, MessageChain().message(text))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[dsh_remote] 发送失败: {exc}")
+
+    async def _send_file(self, umo: str, path: Path) -> bool:
+        try:
+            chain = MessageChain([FileComponent(name=path.name, file=str(path))])
+            await self.context.send_message(umo, chain)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(f"[dsh_remote] 文件发送失败: {exc}")
+            return False
+
+    # ---------------- entry ----------------
+
+    @filter.regex(TRIGGER_REGEX)
+    async def on_dsh_command(self, event: AstrMessageEvent):
+        event.stop_event()
+        if not self._cfg_bool("enabled", True):
+            return
+
+        umo = event.unified_msg_origin
+        allowed = self._allowed_ids()
+        if not allowed:
+            await self._send(
+                umo,
+                "插件还没配置 allowed_user_ids（允许下指令的 QQ 号）。\n"
+                "去 AstrBot 后台「插件 → DSH 远程控制 → 配置」填上你的 QQ 号再试。",
+            )
+            return
+
+        sender = str(event.get_sender_id() or "")
+        if sender not in allowed:
+            if self._cfg_bool("deny_notice", False):
+                await self._send(umo, "这个功能只给配置里允许的人用。")
+            return
+
+        if not self._group_allowed(event):
+            return
+
+        match = TRIGGER_REGEX_PATTERN.match((event.get_message_str() or "").strip())
+        rest = (match.group(1) or "") if match else ""
+        command = dsh_commands.parse_command(rest)
+
+        if command.name == "help":
+            await self._send(umo, HELP_TEXT)
+        elif command.name == "status":
+            await self._send(umo, self._status_text(umo))
+        elif command.name == "stop":
+            await self._stop(umo)
+        elif command.name == "log":
+            path = self._last_output.get(umo)
+            await self._send(umo, f"最近一次完整输出：{path}" if path else "还没有长输出。")
+        elif command.name == "workspace":
+            await self._workspace_command(umo, command.arg)
+        elif command.name == "new":
+            self.state.drop_session(umo)
+            self.state.drop_session(self._session_key(umo, True))
+            if command.task:
+                await self._start(umo, sender, command.task, full=False)
+            else:
+                await self._send(umo, "会话已重置，下一条 `/dsh` 会开新的。")
+        elif command.name == "run":
+            await self._start(umo, sender, command.task, full=command.full)
+        else:
+            await self._send(umo, HELP_TEXT)
+
+    # ---------------- guards ----------------
+
+    def _group_allowed(self, event: AstrMessageEvent) -> bool:
+        try:
+            group_id = str(event.get_group_id() or "")
+        except Exception:  # noqa: BLE001
+            group_id = ""
+        if not group_id:
+            return True
+        whitelist = self._cfg_list("group_whitelist", [])
+        return not whitelist or group_id in whitelist
+
+    def _precheck(self, umo: str, sender: str) -> str | None:
+        now = time.time()
+        if umo in self._runs:
+            return "上一条还在跑；`/dsh stop` 可以先停掉。"
+        cooldown = self._cfg_int("cooldown_sec", 3)
+        last = self._last_start.get(sender, 0.0)
+        if cooldown > 0 and now - last < cooldown:
+            return f"冷却中，{int(cooldown - (now - last)) + 1} 秒后再试。"
+        usage = self._usage.setdefault(sender, deque())
+        while usage and usage[0] < now - 3600:
+            usage.popleft()
+        hourly = self._cfg_int("hourly_limit", 20)
+        if hourly > 0 and len(usage) >= hourly:
+            return f"这一小时已经跑了 {len(usage)} 次，到上限了，歇会儿再试。"
+        return None
+
+    # ---------------- run ----------------
+
+    async def _start(self, umo: str, sender: str, task: str, *, full: bool) -> None:
+        task = (task or "").strip()
+        if not task:
+            await self._send(umo, HELP_TEXT)
+            return
+        if full and not self._cfg_bool("allow_full_access", True):
+            await self._send(umo, "全盘放行被配置关掉了，只能在工作区里跑。")
+            return
+        problem = self._precheck(umo, sender)
+        if problem:
+            await self._send(umo, problem)
+            return
+        if self._workspace() is None:
+            await self._send(umo, "还没设工作区。先发：`/dsh workspace /某个/已存在的目录`")
+            return
+
+        self._last_start[sender] = time.time()
+        self._usage.setdefault(sender, deque()).append(time.time())
+        job = asyncio.create_task(self._run(umo, sender, task, full))
+        self._tasks.add(job)
+        job.add_done_callback(self._tasks.discard)
+
+    async def _run(self, umo: str, sender: str, task: str, full: bool) -> None:
+        started = time.time()
+        workspace = self._workspace()
+        if workspace is None:
+            await self._send(umo, "工作区无效了，重新 `/dsh workspace <目录>` 一下。")
+            return
+        self._runs[umo] = {
+            "started": started,
+            "pid": None,
+            "session": "",
+            "task": qq_format.trim_one_line(task, 60),
+            "full": full,
+            "workspace": str(workspace),
+        }
+        try:
+            session = self.state.session_for(self._session_key(umo, full))
+            short = qq_format.short_session(session.get("sessionId") if session else None)
+            if self._cfg_bool("ack", True):
+                if full:
+                    await self._send(
+                        umo,
+                        f"⚠️ 本次已放行全盘权限（仅这一次）\n🧭 工作区：{workspace}\n🧵 会话：{short}",
+                    )
+                else:
+                    await self._send(
+                        umo,
+                        f"🛰 收到，交给 DSH 了\n🧭 工作区：{workspace}\n🧵 会话：{short}",
+                    )
+
+            if self._sem.locked():
+                await self._send(umo, "⏳ 前面还有任务在跑，已排队。")
+
+            async with self._sem:
+                result = await self._execute(umo, sender, task, full, workspace)
+
+            if umo in self._stopped:
+                return
+            await self._deliver(umo, result, full)
+        except asyncio.TimeoutError:
+            if umo not in self._stopped:
+                await self._send(
+                    umo,
+                    f"⏱ 超过 {self._cfg_int('task_timeout_sec', 1800) // 60} 分钟，已终止。",
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("[dsh_remote] 任务异常")
+            if umo not in self._stopped:
+                await self._send(umo, f"❌ 桥自己出错了：{qq_format.trim_one_line(str(exc), 120)}")
+        finally:
+            self._runs.pop(umo, None)
+            self._stopped.discard(umo)
+            proc = self._procs.pop(umo, None)
+            if proc is not None:
+                await proc.dispose()
+            if full:
+                self._audit(
+                    umo=umo,
+                    sender=sender,
+                    workspace=str(workspace),
+                    session=self._runs_session_hint(self._session_key(umo, full)),
+                    task=qq_format.trim_one_line(task, 200),
+                )
+
+    def _runs_session_hint(self, umo: str) -> str:
+        entry = self.state.session_for(umo)
+        return str(entry.get("sessionId") or "") if entry else ""
+
+    @staticmethod
+    def _session_key(umo: str, full: bool) -> str:
+        """DSH records a sandbox policy per session, so --full keeps its own slot."""
+        return f"{umo}#full" if full else umo
+
+    async def _execute(
+        self,
+        umo: str,
+        sender: str,
+        task: str,
+        full: bool,
+        workspace: Path,
+    ) -> dict:
+        node, bin_js = self._command_paths()
+        if not node:
+            return {
+                "ok": False,
+                "text": "找不到 node。装好 Node.js，或在插件配置里填 node_path。",
+            }
+        if not bin_js:
+            return {
+                "ok": False,
+                "text": (
+                    "找不到 DSH CLI（@deepseek-ai/dsh/lib/bin.js）。\n"
+                    "确认已 `npm i -g @deepseek-ai/dsh`，或在插件配置里填 dsh_bin。"
+                ),
+            }
+
+        ws = str(workspace)
+        session_key = self._session_key(umo, full)
+        entry = self.state.session_for(session_key)
+        session_id: str | None = None
+        if entry:
+            candidate = str(entry.get("sessionId") or "")
+            same_cwd = str(entry.get("cwd") or "") == ws
+            if candidate and same_cwd and dsh_runner.session_dir_exists(
+                self._dsh_home(), ws, candidate
+            ):
+                session_id = candidate
+            else:
+                self.state.drop_session(session_key)
+
+        result: dict = {"ok": False, "text": "", "reason": None, "exit": None, "stderr": ""}
+        restarted = False
+        for _attempt in range(2):
+            proc = dsh_runner.DshProcess(
+                node=node,
+                bin_js=bin_js,
+                overlay=self._overlays[full],
+                cwd=workspace,
+                env=self._env(),
+                session_id=session_id,
+                timeout_sec=float(self._cfg_int("task_timeout_sec", 1800)),
+            )
+            self._procs[umo] = proc
+            self._runs[umo]["pid"] = None
+            try:
+                await proc.start(self._prompt(task))
+                self._runs[umo]["pid"] = proc.pid
+                final_text, last_text, reason, error_msg = await self._pump(umo, proc, session_key)
+                exit_code = await proc.wait()
+                stderr = proc.stderr_tail()
+                result = {
+                    "ok": exit_code == 0 and bool(final_text or last_text),
+                    "text": final_text or last_text,
+                    "reason": reason,
+                    "exit": exit_code,
+                    "stderr": stderr,
+                    "error": error_msg,
+                    "session_id": session_id,
+                }
+                if (
+                    exit_code != 0
+                    and not (final_text or last_text)
+                    and session_id
+                    and "session" in stderr.lower()
+                ):
+                    # Stale mapping (deleted / incompatible session): retry once fresh.
+                    self.state.drop_session(session_key)
+                    session_id = None
+                    restarted = True
+                    continue
+                break
+            finally:
+                self._procs.pop(umo, None)
+                await proc.dispose()
+
+        result["restarted"] = restarted
+        return result
+
+    async def _pump(self, umo: str, proc: dsh_runner.DshProcess, session_key: str):
+        final_text = ""
+        last_text = ""
+        reason = None
+        error_msg = ""
+        progress_count = 0
+        last_progress = 0.0
+        interval = max(1, self._cfg_int("progress_interval_sec", 8))
+        max_progress = max(0, self._cfg_int("progress_max", 8))
+        want_progress = self._cfg_bool("progress", True)
+
+        async for event in proc.events():
+            kind = event.get("type")
+            if kind == "session":
+                session_id = str(event.get("sessionId") or "")
+                cwd = str(event.get("cwd") or "")
+                if session_id:
+                    self.state.set_session(session_key, session_id, cwd or str(self._workspace() or ""))
+                    self._runs[umo]["session"] = session_id
+            elif kind == "tool_call":
+                tool = str(event.get("tool") or "")
+                if not want_progress or progress_count >= max_progress:
+                    continue
+                if tool in qq_format.QUIET_TOOLS:
+                    continue
+                now = time.monotonic()
+                if now - last_progress < interval:
+                    continue
+                line = qq_format.describe_tool(tool, event.get("input"))
+                if line:
+                    await self._send(umo, line)
+                    progress_count += 1
+                    last_progress = now
+            elif kind == "text":
+                last_text += str(event.get("text") or "")
+            elif kind == "status":
+                if event.get("phase") == "turn_end":
+                    reason = event.get("reason")
+            elif kind == "final":
+                final_text = str(event.get("text") or "")
+            elif kind == "error":
+                error_msg = str(event.get("message") or event.get("error") or "")
+
+        return final_text, last_text, reason, error_msg
+
+    # ---------------- delivery ----------------
+
+    async def _deliver(self, umo: str, result: dict, full: bool) -> None:
+        text = qq_format.prepare_for_qq(str(result.get("text") or ""))
+        if not text:
+            text = str(result.get("error") or "").strip()
+        duration = time.time() - self._runs.get(umo, {}).get("started", time.time())
+        elapsed = qq_format.format_duration(duration)
+
+        prefix = "⚠️ 全盘放行 · " if full else ""
+        if result.get("ok"):
+            header = f"{prefix}✅ 完成（{elapsed}）"
+            if result.get("restarted"):
+                header += "\n（原会话丢失，已开新会话）"
+            reason = result.get("reason") or {}
+            if isinstance(reason, dict) and reason.get("kind") == "length":
+                header += "\n（达到长度上限）"
+        else:
+            header = f"{prefix}❌ 没跑完（{elapsed}）"
+            detail = text or qq_format.trim_one_line(str(result.get("stderr") or ""), 300)
+            text = detail or "没有拿到输出。"
+            if "MISSING_CREDENTIAL" in str(result.get("stderr") or ""):
+                text = (
+                    "DSH 没拿到 DeepSeek 凭据：把插件配置 auth_mode 改成 api_key 并填 api_key，"
+                    "或确认 DSH 里已保存 key。"
+                )
+
+        limit = max(200, self._cfg_int("max_chars_per_message", 1000))
+        file_threshold = max(limit, self._cfg_int("send_file_over_chars", 3000))
+
+        await self._send(umo, header)
+
+        if len(text) > file_threshold:
+            path = self._save_output(umo, text)
+            self._last_output[umo] = path
+            await self._send(umo, text[:limit].rstrip() + "\n…（完整内容见文件）")
+            sent = await self._send_file(umo, path)
+            await self._send(
+                umo,
+                f"📄 全文已存：{path}" if not sent else f"📄 文件发出去了（{path}）",
+            )
+            return
+
+        chunks = qq_format.number_chunks(qq_format.split_message(text, limit))
+        for chunk in chunks:
+            await self._send(umo, chunk)
+
+    def _save_output(self, umo: str, text: str) -> Path:
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        tag = umo.replace(":", "_").replace("\\", "_").replace("/", "_")[-24:]
+        path = self.out_dir / f"{stamp}-{tag}.md"
+        try:
+            path.write_text(text, encoding="utf-8")
+        except OSError as exc:
+            logger.warning(f"[dsh_remote] 写输出失败: {exc}")
+        return path
+
+    # ---------------- commands ----------------
+
+    def _status_text(self, umo: str) -> str:
+        workspace = self.state.workspace or self._cfg_str("workspace", "") or "未设置"
+        lines = [f"🧭 工作区：{workspace}"]
+        normal = self.state.session_for(umo)
+        full = self.state.session_for(self._session_key(umo, True))
+        if normal:
+            lines.append(
+                f"🧵 会话：{qq_format.short_session(normal.get('sessionId'))}"
+                f"（{normal.get('cwd') or '?'}）"
+            )
+        else:
+            lines.append("🧵 会话：还没开")
+        if full:
+            lines.append(f"⚠️ 全盘会话：{qq_format.short_session(full.get('sessionId'))}")
+        run = self._runs.get(umo)
+        if run:
+            elapsed = qq_format.format_duration(time.time() - run["started"])
+            bits = [f"⏳ 正在跑：{run['task']}（{elapsed}"]
+            if run.get("pid"):
+                bits.append(f"，pid {run['pid']}")
+            lines.append("".join(bits) + "）")
+            if run.get("full"):
+                lines.append("⚠️ 本次是全盘放行")
+        else:
+            lines.append("💤 空闲")
+        if self._sem.locked():
+            lines.append("📚 还有其他任务在跑")
+        return "\n".join(lines)
+
+    async def _stop(self, umo: str) -> None:
+        proc = self._procs.get(umo)
+        if proc is None:
+            await self._send(umo, "现在没有在跑的任务。")
+            return
+        self._stopped.add(umo)
+        await proc.kill()
+        await self._send(umo, "🛑 已终止。")
+
+    async def _workspace_command(self, umo: str, arg: str) -> None:
+        arg = (arg or "").strip().strip('"').strip("'")
+        if not arg:
+            current = self.state.workspace or self._cfg_str("workspace", "")
+            await self._send(
+                umo,
+                f"当前工作区：{current or '未设置'}\n设置：`/dsh workspace /已存在的/目录`",
+            )
+            return
+        path, problem = self._validate_workspace(arg)
+        if path is None:
+            await self._send(umo, f"不行：{problem}")
+            return
+        self.state.set_workspace(str(path))
+        await self._send(
+            umo,
+            f"✅ 工作区改成：{path}\n（之前的会话映射已清空，下一条 `/dsh` 开新会话）",
+        )
+
+    @staticmethod
+    def _validate_workspace(raw: str) -> tuple[Path | None, str]:
+        path = Path(raw).expanduser()
+        if not path.is_absolute():
+            return None, "要给绝对路径，比如 /home/you/project 或 C:\\Users\\you\\project"
+        try:
+            resolved = path.resolve(strict=True)
+        except FileNotFoundError:
+            return None, "这个目录不存在"
+        except OSError as exc:
+            return None, f"读不了这个路径（{exc}）"
+        if not resolved.is_dir():
+            return None, "这不是目录"
+        if resolved.parent == resolved:
+            return None, "不能用根目录"
+        low = str(resolved).lower()
+        for bad in _forbidden_roots():
+            if low == bad or low.startswith(bad + os.sep):
+                return None, "系统目录不行，换一个"
+        return resolved, ""
+
+    # ---------------- audit / lifecycle ----------------
+
+    def _audit(self, **fields) -> None:
+        record = {"ts": time.strftime("%Y-%m-%d %H:%M:%S"), **fields}
+        try:
+            with (self.data_dir / "audit.jsonl").open("a", encoding="utf-8") as handle:
+                handle.write(json.dumps(record, ensure_ascii=False) + "\n")
+        except OSError as exc:
+            logger.warning(f"[dsh_remote] 审计写入失败: {exc}")
+
+    async def terminate(self):
+        logger.info("[dsh_remote] terminate: 清理在跑的任务")
+        for job in list(self._tasks):
+            job.cancel()
+        for proc in list(self._procs.values()):
+            try:
+                await proc.kill()
+            except Exception:  # noqa: BLE001
+                pass
+        self._procs.clear()
+        self._runs.clear()

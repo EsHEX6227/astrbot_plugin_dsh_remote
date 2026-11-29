@@ -1,0 +1,23 @@
+# runtime data — never commit
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+
+# plugin runtime state (normally lives in AstrBot/data/plugin_data)
+state.json
+state.json.tmp
+overlay.yml
+overlay-full.yml
+audit.jsonl
+out/
+
+# local config backups
+*.local.json
+.env
+
+# editors
+.vscode/
+.idea/
+*.swp
+.DS_Store

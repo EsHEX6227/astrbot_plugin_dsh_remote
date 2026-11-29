@@ -1,0 +1,126 @@
+{
+  "enabled": {
+    "description": "启用 DSH 远程控制",
+    "type": "bool",
+    "default": true
+  },
+  "allowed_user_ids": {
+    "description": "允许下指令的 QQ 号",
+    "type": "list",
+    "default": [],
+    "items": { "type": "string" },
+    "hint": "必填。只认这里列出的 QQ；留空时插件会拒绝所有指令并提示来配置。"
+  },
+  "group_whitelist": {
+    "description": "允许使用的群号",
+    "type": "list",
+    "default": [],
+    "items": { "type": "string" },
+    "hint": "留空 = 白名单用户在任意群都能用；填了则只认这些群。"
+  },
+  "deny_notice": {
+    "description": "非白名单用户发指令时回一句拒绝",
+    "type": "bool",
+    "default": false,
+    "hint": "关闭时完全静默，避免在群里暴露。"
+  },
+  "workspace": {
+    "description": "DSH 工作区（绝对路径）",
+    "type": "string",
+    "default": "",
+    "hint": "留空则首次使用会用 /dsh workspace 设置；也可直接填。DSH 只能写这个目录。"
+  },
+  "node_path": {
+    "description": "node 可执行文件路径",
+    "type": "string",
+    "default": "",
+    "hint": "留空自动探测 PATH 与常见安装位置。"
+  },
+  "dsh_bin": {
+    "description": "DSH CLI 入口 bin.js",
+    "type": "string",
+    "default": "",
+    "hint": "留空自动探测全局 npm 安装（node_modules/@deepseek-ai/dsh/lib/bin.js）。"
+  },
+  "dsh_home": {
+    "description": "DSH home",
+    "type": "string",
+    "default": "",
+    "hint": "留空用 ~/.dsh。会话与已保存凭据都从这里读；想隔离就改成单独目录（并用 api_key 模式）。"
+  },
+  "auth_mode": {
+    "description": "凭据方式",
+    "type": "string",
+    "default": "saved",
+    "options": ["saved", "api_key"],
+    "hint": "saved = 复用 DSH 已保存的 DEEPSEEK_API_KEY；api_key = 用下面那栏。"
+  },
+  "api_key": {
+    "description": "DeepSeek API key（auth_mode=api_key 时使用）",
+    "type": "string",
+    "default": "",
+    "hint": "只传给子进程环境，不写状态文件、不进日志。"
+  },
+  "allow_full_access": {
+    "description": "允许 /dsh --full 单次全盘放行",
+    "type": "bool",
+    "default": true
+  },
+  "task_timeout_sec": {
+    "description": "单任务超时（秒）",
+    "type": "int",
+    "default": 1800
+  },
+  "max_concurrent": {
+    "description": "全局并发任务数",
+    "type": "int",
+    "default": 2
+  },
+  "cooldown_sec": {
+    "description": "同一用户的冷却（秒）",
+    "type": "int",
+    "default": 3
+  },
+  "hourly_limit": {
+    "description": "每小时任务上限",
+    "type": "int",
+    "default": 20,
+    "hint": "防刷、防跑飞烧 token；0 = 不限。"
+  },
+  "ack": {
+    "description": "先回执再执行",
+    "type": "bool",
+    "default": true
+  },
+  "progress": {
+    "description": "推送执行进度",
+    "type": "bool",
+    "default": true
+  },
+  "progress_interval_sec": {
+    "description": "进度最小间隔（秒）",
+    "type": "int",
+    "default": 8
+  },
+  "progress_max": {
+    "description": "单任务最多推几条进度",
+    "type": "int",
+    "default": 8
+  },
+  "max_chars_per_message": {
+    "description": "单条 QQ 消息字数上限",
+    "type": "int",
+    "default": 1000
+  },
+  "send_file_over_chars": {
+    "description": "结果超过多少字改发文件",
+    "type": "int",
+    "default": 3000
+  },
+  "prompt_prefix": {
+    "description": "任务前缀（{task} 占位）",
+    "type": "string",
+    "default": "",
+    "hint": "留空用内置模板：约束纯文本、600 字内、不要申请提权。"
+  }
+}
