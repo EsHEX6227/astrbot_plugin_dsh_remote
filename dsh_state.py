@@ -102,3 +102,9 @@ class StateStore:
 
     def session_count(self) -> int:
         return len(self._data["sessions"])
+
+    def iter_sessions(self):
+        """Yield (key, entry) pairs for every mapped conversation."""
+        for key, entry in list(self._data["sessions"].items()):
+            if isinstance(entry, dict):
+                yield key, entry

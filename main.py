@@ -50,6 +50,7 @@ HELP_TEXT = """🛰 DSH 远程控制
 /dsh new [任务]    丢掉当前会话，开新的
 /dsh status        看会话、工作区、是否在跑
 /dsh tasks         最近几个任务
+/dsh sessions      已映射的 DSH 会话
 /dsh stop          终止正在跑的任务
 /dsh workspace     看工作区；带路径则切换
 /dsh log           最近一次长输出的文件路径
@@ -84,7 +85,7 @@ def _forbidden_roots() -> tuple[str, ...]:
     "dsh_remote",
     "EsHEX6227",
     "从 QQ 遥控本机 DeepSeek Harness 执行任务：/dsh 任务，默认工作区受限，--full 单次放行",
-    "1.2.0",
+    "1.2.1",
 )
 class DshRemote(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -256,6 +257,8 @@ class DshRemote(Star):
             await self._send(umo, self._status_text(umo))
         elif command.name == "tasks":
             await self._send(umo, self._tasks_text())
+        elif command.name == "sessions":
+            await self._send(umo, self._sessions_text())
         elif command.name == "stop":
             await self._stop(umo)
         elif command.name == "log":
@@ -390,6 +393,19 @@ class DshRemote(Star):
             lines.append(
                 f"{flag} #{item['tid']} {item['task']}"
                 f"（{qq_format.format_duration(item['dur'])}，{item['steps']} 步）"
+            )
+        return "\n".join(lines)
+
+    def _sessions_text(self) -> str:
+        entries = list(self.state.iter_sessions())
+        if not entries:
+            return "还没有映射的 DSH 会话。"
+        lines = ["🧵 已映射的 DSH 会话："]
+        for key, entry in entries[:10]:
+            label = "全盘" if key.endswith("#full") else "普通"
+            lines.append(
+                f"· {label} {qq_format.short_session(entry.get('sessionId'))}"
+                f" → {entry.get('cwd') or '?'}"
             )
         return "\n".join(lines)
 
@@ -534,7 +550,8 @@ class DshRemote(Star):
     async def on_llm_request(self, event, req) -> None:
         if self._cfg_str("control_mode", "persona").lower() != "persona":
             return
-        if not self._tool_event_ok(event):
+        allowed = self._tool_event_ok(event)
+        if not allowed and not event.is_private_chat():
             return
         try:
             self._inject_tail(req, self._persona_guidance())
@@ -556,6 +573,21 @@ class DshRemote(Star):
                 parts.append(TextPart(text=text))
         except Exception:  # noqa: BLE001
             parts.append({"type": "text", "text": text})
+
+    @filter.on_llm_request(priority=-300000)
+    async def _check_tools_visible(self, event, req) -> None:
+        """Runs after other plugins rewrite the request; flags missing dsh tools."""
+        if self._cfg_str("control_mode", "persona").lower() != "persona":
+            return
+        tool_set = getattr(req, "func_tool", None)
+        tools = getattr(tool_set, "tools", None) or []
+        names = {str(getattr(tool, "name", "")) for tool in tools}
+        if "dsh_delegate" not in names:
+            logger.warning(
+                "[dsh_remote] 本次请求没有 dsh_delegate（工具数 %d，sender=%s）",
+                len(names),
+                event.get_sender_id(),
+            )
 
     # ---------------- guards ----------------
 
