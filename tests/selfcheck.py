@@ -18,6 +18,7 @@ import dsh_commands  # noqa: E402
 import dsh_env  # noqa: E402
 import dsh_runner  # noqa: E402
 import dsh_state  # noqa: E402
+import nlp_route  # noqa: E402
 import qq_format  # noqa: E402
 
 
@@ -65,6 +66,47 @@ def test_qq_format() -> None:
     assert "读文件" in qq_format.describe_tool("read", {"file_path": "/tmp/a.txt"})
     assert qq_format.format_duration(3661) == "1 小时 1 分"
     assert qq_format.short_session("session-abcdef012345") == "abcdef01"
+
+
+def test_nlp_route() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        workspace = Path(tmp)
+        (workspace / "a.txt").write_text("hello", encoding="utf-8")
+        (workspace / "notes.md").write_text("n", encoding="utf-8")
+        nested = workspace / "sub"
+        nested.mkdir()
+        (nested / "photo.png").write_bytes(b"\x89PNG")
+
+        send = nlp_route.route(
+            "把 a.txt 发我", mode="auto", workspace=workspace, search_roots=[workspace]
+        )
+        assert send.kind == "send" and send.target.endswith("a.txt")
+
+        by_name = nlp_route.route(
+            "发我 notes.md", mode="auto", workspace=workspace, search_roots=[workspace]
+        )
+        assert by_name.kind == "send" and by_name.target.endswith("notes.md")
+
+        find = nlp_route.route(
+            "找一下 photo 文件", mode="auto", workspace=workspace, search_roots=[workspace]
+        )
+        assert find.kind in ("send", "find")
+
+        task = nlp_route.route(
+            "帮我重构一下登录模块", mode="auto", workspace=workspace, search_roots=[workspace]
+        )
+        assert task.kind == "task"
+
+        chat = nlp_route.route("在吗", mode="auto", workspace=workspace)
+        assert chat.kind == "chat"
+
+        assert nlp_route.route("晚安", mode="all", workspace=workspace).kind == "chat"
+        assert nlp_route.route("随便写点什么", mode="all", workspace=workspace).kind == "task"
+        assert nlp_route.route("帮我看看", mode="off", workspace=workspace).kind == "chat"
+
+        hits = nlp_route.search_files("photo", [workspace])
+        assert len(hits) == 1 and hits[0].name == "photo.png"
+        assert nlp_route.format_size(2048) == "2.0 KB"
 
 
 def test_state_roundtrip() -> None:
@@ -144,6 +186,7 @@ def test_runner() -> None:
 def main() -> int:
     test_parse_command()
     test_qq_format()
+    test_nlp_route()
     test_state_roundtrip()
     test_env_resolution()
     test_runner()

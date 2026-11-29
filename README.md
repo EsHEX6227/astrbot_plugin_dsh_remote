@@ -64,10 +64,50 @@ AstrBot 后台 → 插件 → 安装，搜索 `astrbot_plugin_dsh_remote`。
 | `/dsh --full <任务>` | 本次以 `danger-full-access` 跑，写审计 |
 | `/dsh new [任务]` | 丢掉当前会话，开新的 |
 | `/dsh status` | 工作区、会话、是否在跑 |
+| `/dsh tasks` | 最近几个任务（耗时、步数、成败） |
 | `/dsh stop` | 终止正在跑的任务（杀进程树） |
 | `/dsh workspace [路径]` | 查看/切换工作区（切换会清空会话映射） |
 | `/dsh log` | 最近一次长输出的文件路径 |
 | `/dsh help` | 说明 |
+
+## 自然语言
+
+不必每次都打 `/dsh`。在私聊里直接说人话，插件会先做一次**不用模型的难度判断**：
+
+| 你发的 | 处理 |
+|---|---|
+| 「把 report.pdf 发我」「发我桌面那个截图」 | 本地找文件并直接发，不占用 DSH |
+| 「找一下 config.yaml」「有没有 xxx 文件」 | 本地按文件名搜索，列出路径与大小 |
+| 「帮我改一下登录接口」「把这个目录清理一下」 | 交给 DSH，带会话续聊 |
+| 「在吗」「晚安」 | 不拦，正常交给郁洁的人格回复 |
+
+- `nlp_mode`：`auto`（默认，只把明显是干活的话交给 DSH）/ `all`（除基础文件操作外全交 DSH）/ `off`（只认 `/dsh`）。
+- `nlp_scope`：默认只在私聊生效；群里仍用 `/dsh`（或先唤醒机器人）。
+- 找文件范围由 `file_search_roots` 控制，默认工作区 + 桌面/下载/文档，带时间预算。
+
+## 任务反馈
+
+一次任务在 QQ 里大致长这样：
+
+```
+🛰 收到，交给 DSH 了
+🧭 工作区：C:\work\app
+🧵 会话：3da472f6
+#231700
+
+🔧 读文件：src/login.ts
+🔧 改文件：src/login.ts
+⏳ 还在跑（2 分 10 秒 · 6 步 · 最近：跑命令）
+
+✅ 完成（3 分 42 秒 · 9 步 · 改动 2 个文件）
+📝 改动：login.ts、auth.test.ts
+（正文…）
+```
+
+- 回执带任务号（`#231700`）与会话短码，方便对账。
+- 进度按 `progress_interval_sec` 节流；长时间没动作时按 `heartbeat_sec` 报一次心跳。
+- 结束时给出耗时、步数、改动文件；`/dsh tasks` 可回看最近 10 个任务。
+- 长答案分条发送，超阈值落盘为 `.md` 并作为文件发出。
 
 ## 配置
 
@@ -77,6 +117,10 @@ AstrBot 后台 → 插件 → 安装，搜索 `astrbot_plugin_dsh_remote`。
 |---|---|---|
 | `allowed_user_ids` | `[]` | **必填**，允许下指令的 QQ 号 |
 | `workspace` | `""` | DSH 工作区；留空则用 `/dsh workspace` 设置 |
+| `nlp_mode` | `auto` | `off` / `auto` / `all`，自然语言接管程度 |
+| `nlp_scope` | `private` | `private` 只私聊；`all` 群里也生效 |
+| `file_search_roots` | `[]` | 找文件范围；`{workspace}` 代表工作区 |
+| `heartbeat_sec` | `90` | 长任务心跳间隔 |
 | `group_whitelist` | `[]` | 留空 = 白名单用户在任意群可用 |
 | `node_path` / `dsh_bin` | `""` | 留空自动探测 |
 | `dsh_home` | `""` | 留空用 `~/.dsh` |

@@ -30,6 +30,33 @@
     "default": "",
     "hint": "留空则首次使用会用 /dsh workspace 设置；也可直接填。DSH 只能写这个目录。"
   },
+  "nlp_mode": {
+    "description": "自然语言模式",
+    "type": "string",
+    "default": "auto",
+    "options": ["off", "auto", "all"],
+    "hint": "auto = 只把明显是干活的消息交给 DSH；all = 除基础文件操作外全部交给 DSH；off = 只认 /dsh。"
+  },
+  "nlp_scope": {
+    "description": "自然语言生效范围",
+    "type": "string",
+    "default": "private",
+    "options": ["private", "all"],
+    "hint": "private = 只对私聊生效，群里仍需 /dsh；all = 允许的群里也生效（需先唤醒机器人）。"
+  },
+  "file_search_roots": {
+    "description": "找文件/找附件时搜索的根目录",
+    "type": "list",
+    "default": [],
+    "items": { "type": "string" },
+    "hint": "留空 = 工作区 + 桌面/下载/文档。可用 {workspace} 代表工作区。"
+  },
+  "heartbeat_sec": {
+    "description": "长任务心跳间隔（秒）",
+    "type": "int",
+    "default": 90,
+    "hint": "任务长时间没有新动作时，隔多久在 QQ 里报一次「还在跑」。"
+  },
   "node_path": {
     "description": "node 可执行文件路径",
     "type": "string",

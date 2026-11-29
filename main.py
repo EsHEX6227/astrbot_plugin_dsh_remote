@@ -27,7 +27,7 @@ from astrbot.api.star import Context, Star, register
 from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.utils.astrbot_path import get_astrbot_plugin_data_path
 
-from . import dsh_commands, dsh_env, dsh_runner, dsh_state, qq_format
+from . import dsh_commands, dsh_env, dsh_runner, dsh_state, nlp_route, qq_format
 
 PLUGIN_ID = "astrbot_plugin_dsh_remote"
 
@@ -49,10 +49,13 @@ HELP_TEXT = """🛰 DSH 远程控制
 /dsh --full <任务> 本次放行全盘权限（会记审计）
 /dsh new [任务]    丢掉当前会话，开新的
 /dsh status        看会话、工作区、是否在跑
+/dsh tasks         最近几个任务
 /dsh stop          终止正在跑的任务
 /dsh workspace     看工作区；带路径则切换
 /dsh log           最近一次长输出的文件路径
-/dsh help          这份说明"""
+/dsh help          这份说明
+
+自然语言：直接说要做的事即可（发文件/找文件这类基础操作会本地处理，其余交给 DSH）。"""
 
 
 def _forbidden_roots() -> tuple[str, ...]:
@@ -81,7 +84,7 @@ def _forbidden_roots() -> tuple[str, ...]:
     "dsh_remote",
     "EsHEX6227",
     "从 QQ 遥控本机 DeepSeek Harness 执行任务：/dsh 任务，默认工作区受限，--full 单次放行",
-    "1.0.0",
+    "1.1.0",
 )
 class DshRemote(Star):
     def __init__(self, context: Context, config: dict | None = None):
@@ -99,6 +102,7 @@ class DshRemote(Star):
         self._last_start: dict[str, float] = {}
         self._usage: dict[str, deque] = {}
         self._last_output: dict[str, Path] = {}
+        self._recent: deque = deque(maxlen=10)
         self._sem = asyncio.Semaphore(max(1, self._cfg_int("max_concurrent", 2)))
         self._overlays: dict[bool, Path] = {}
 
@@ -244,6 +248,8 @@ class DshRemote(Star):
             await self._send(umo, HELP_TEXT)
         elif command.name == "status":
             await self._send(umo, self._status_text(umo))
+        elif command.name == "tasks":
+            await self._send(umo, self._tasks_text())
         elif command.name == "stop":
             await self._stop(umo)
         elif command.name == "log":
@@ -262,6 +268,122 @@ class DshRemote(Star):
             await self._start(umo, sender, command.task, full=command.full)
         else:
             await self._send(umo, HELP_TEXT)
+
+    # ---------------- natural language ----------------
+
+    @filter.event_message_type(filter.EventMessageType.ALL)
+    async def on_natural_message(self, event: AstrMessageEvent):
+        mode = self._cfg_str("nlp_mode", "auto").lower()
+        if mode not in ("auto", "all"):
+            return
+        text = (event.get_message_str() or "").strip()
+        if not text or text.startswith(("/", "／")):
+            return
+        if TRIGGER_REGEX_PATTERN.match(text):
+            return
+        umo = event.unified_msg_origin
+        allowed = self._allowed_ids()
+        sender = str(event.get_sender_id() or "")
+        if not allowed or sender not in allowed:
+            return
+        scope = self._cfg_str("nlp_scope", "private").lower()
+        if scope == "private" and not event.is_private_chat():
+            return
+        if not self._group_allowed(event) or umo in self._runs:
+            return
+
+        decision = nlp_route.route(
+            text,
+            mode=mode,
+            workspace=self._workspace(),
+            search_roots=self._file_roots(),
+        )
+        if decision.kind == "chat":
+            return
+        event.stop_event()
+        if decision.kind in ("send", "find"):
+            await self._handle_file_task(umo, decision)
+            return
+        await self._start(umo, sender, decision.target or text, full=False, origin="nl")
+
+    async def _handle_file_task(self, umo: str, decision: nlp_route.Route) -> None:
+        if decision.kind == "send":
+            path = Path(decision.target)
+            try:
+                size = path.stat().st_size
+            except OSError:
+                size = 0
+            if not path.is_file():
+                await self._send(umo, f"没找到这个文件：{path}")
+                return
+            if size > 100 * 1024 * 1024:
+                await self._send(umo, f"文件太大（{nlp_route.format_size(size)}），不发了：{path}")
+                return
+            sent = await self._send_file(umo, path)
+            if sent:
+                await self._send(umo, f"📎 {path.name}（{nlp_route.format_size(size)}）")
+            else:
+                await self._send(umo, f"发不出去，文件在这：{path}")
+            return
+
+        query = decision.target
+        hits = nlp_route.search_files(query, self._file_roots())
+        if not hits:
+            roots = "、".join(str(p) for p in self._file_roots()[:4]) or "工作区"
+            await self._send(umo, f"没找到「{query}」。查过：{roots}")
+            return
+        if len(hits) == 1:
+            await self._handle_file_task(umo, nlp_route.Route("send", str(hits[0])))
+            return
+        lines = [f"找到 {len(hits)} 个「{query}」："]
+        for hit in hits[:6]:
+            try:
+                size = nlp_route.format_size(hit.stat().st_size)
+            except OSError:
+                size = "?"
+            lines.append(f"· {hit.name}（{size}）\n  {hit}")
+        if len(hits) > 6:
+            lines.append(f"…还有 {len(hits) - 6} 个")
+        lines.append("要发哪个就回完整路径。")
+        await self._send(umo, "\n".join(lines))
+
+    def _file_roots(self) -> list[Path]:
+        configured = self._cfg_list("file_search_roots", [])
+        workspace = self._workspace()
+        roots: list[Path] = []
+        if workspace:
+            roots.append(workspace)
+        if not configured:
+            for name in ("Desktop", "Downloads", "Documents"):
+                candidate = Path.home() / name
+                if candidate.is_dir():
+                    roots.append(candidate)
+        else:
+            for item in configured:
+                if item == "{workspace}":
+                    if workspace:
+                        roots.append(workspace)
+                    continue
+                candidate = Path(item).expanduser()
+                if candidate.is_dir():
+                    roots.append(candidate)
+        unique: list[Path] = []
+        for root in roots:
+            if root not in unique:
+                unique.append(root)
+        return unique
+
+    def _tasks_text(self) -> str:
+        if not self._recent:
+            return "还没有跑过任务。"
+        lines = ["🕘 最近任务："]
+        for item in reversed(self._recent):
+            flag = "✅" if item.get("ok") else "❌"
+            lines.append(
+                f"{flag} #{item['tid']} {item['task']}"
+                f"（{qq_format.format_duration(item['dur'])}，{item['steps']} 步）"
+            )
+        return "\n".join(lines)
 
     # ---------------- guards ----------------
 
@@ -293,7 +415,9 @@ class DshRemote(Star):
 
     # ---------------- run ----------------
 
-    async def _start(self, umo: str, sender: str, task: str, *, full: bool) -> None:
+    async def _start(
+        self, umo: str, sender: str, task: str, *, full: bool, origin: str = "cmd"
+    ) -> None:
         task = (task or "").strip()
         if not task:
             await self._send(umo, HELP_TEXT)
@@ -311,41 +435,53 @@ class DshRemote(Star):
 
         self._last_start[sender] = time.time()
         self._usage.setdefault(sender, deque()).append(time.time())
-        job = asyncio.create_task(self._run(umo, sender, task, full))
+        job = asyncio.create_task(self._run(umo, sender, task, full, origin))
         self._tasks.add(job)
         job.add_done_callback(self._tasks.discard)
 
-    async def _run(self, umo: str, sender: str, task: str, full: bool) -> None:
+    async def _run(
+        self, umo: str, sender: str, task: str, full: bool, origin: str = "cmd"
+    ) -> None:
         started = time.time()
+        tid = time.strftime("%H%M%S")
         workspace = self._workspace()
         if workspace is None:
             await self._send(umo, "工作区无效了，重新 `/dsh workspace <目录>` 一下。")
             return
         self._runs[umo] = {
             "started": started,
+            "tid": tid,
+            "origin": origin,
             "pid": None,
             "session": "",
             "task": qq_format.trim_one_line(task, 60),
             "full": full,
             "workspace": str(workspace),
+            "steps": 0,
+            "last_tool": "",
+            "files": [],
         }
+        beat: asyncio.Task | None = None
         try:
             session = self.state.session_for(self._session_key(umo, full))
             short = qq_format.short_session(session.get("sessionId") if session else None)
             if self._cfg_bool("ack", True):
+                head = "🧠 不是基础文件操作，交给 DSH" if origin == "nl" else "🛰 收到，交给 DSH 了"
                 if full:
                     await self._send(
                         umo,
-                        f"⚠️ 本次已放行全盘权限（仅这一次）\n🧭 工作区：{workspace}\n🧵 会话：{short}",
+                        f"⚠️ 本次已放行全盘权限（仅这一次）\n🧭 工作区：{workspace}\n🧵 会话：{short}\n#{tid}",
                     )
                 else:
                     await self._send(
                         umo,
-                        f"🛰 收到，交给 DSH 了\n🧭 工作区：{workspace}\n🧵 会话：{short}",
+                        f"{head}\n🧭 工作区：{workspace}\n🧵 会话：{short}\n#{tid}",
                     )
 
             if self._sem.locked():
                 await self._send(umo, "⏳ 前面还有任务在跑，已排队。")
+
+            beat = asyncio.create_task(self._heartbeat(umo, started))
 
             async with self._sem:
                 result = await self._execute(umo, sender, task, full, workspace)
@@ -364,11 +500,24 @@ class DshRemote(Star):
             if umo not in self._stopped:
                 await self._send(umo, f"❌ 桥自己出错了：{qq_format.trim_one_line(str(exc), 120)}")
         finally:
-            self._runs.pop(umo, None)
+            if beat is not None:
+                beat.cancel()
+            run = self._runs.pop(umo, None) or {}
             self._stopped.discard(umo)
             proc = self._procs.pop(umo, None)
             if proc is not None:
                 await proc.dispose()
+            if run:
+                self._recent.append(
+                    {
+                        "tid": run.get("tid") or tid,
+                        "task": run.get("task") or qq_format.trim_one_line(task, 40),
+                        "dur": max(0.0, time.time() - started),
+                        "steps": int(run.get("steps") or 0),
+                        "ok": bool(run.get("ok")),
+                        "files": len(run.get("files") or []),
+                    }
+                )
             if full:
                 self._audit(
                     umo=umo,
@@ -377,6 +526,18 @@ class DshRemote(Star):
                     session=self._runs_session_hint(self._session_key(umo, full)),
                     task=qq_format.trim_one_line(task, 200),
                 )
+
+    async def _heartbeat(self, umo: str, started: float) -> None:
+        interval = max(20, self._cfg_int("heartbeat_sec", 90))
+        while True:
+            await asyncio.sleep(interval)
+            run = self._runs.get(umo)
+            if not run:
+                return
+            elapsed = qq_format.format_duration(time.time() - started)
+            steps = int(run.get("steps") or 0)
+            last = run.get("last_tool") or "思考中"
+            await self._send(umo, f"⏳ 还在跑（{elapsed} · {steps} 步 · 最近：{last}）")
 
     def _runs_session_hint(self, umo: str) -> str:
         entry = self.state.session_for(umo)
@@ -493,6 +654,21 @@ class DshRemote(Star):
                     self._runs[umo]["session"] = session_id
             elif kind == "tool_call":
                 tool = str(event.get("tool") or "")
+                run = self._runs.get(umo)
+                if run is not None:
+                    run["steps"] = int(run.get("steps") or 0) + 1
+                    run["last_tool"] = qq_format.describe_tool(tool, event.get("input"))
+                    if tool in ("write", "edit", "str_replace_editor"):
+                        data = event.get("input")
+                        target = (
+                            data.get("file_path") or data.get("path")
+                            if isinstance(data, dict)
+                            else None
+                        )
+                        if isinstance(target, str) and target:
+                            files = run.setdefault("files", [])
+                            if target not in files:
+                                files.append(target)
                 if not want_progress or progress_count >= max_progress:
                     continue
                 if tool in qq_format.QUIET_TOOLS:
@@ -523,19 +699,29 @@ class DshRemote(Star):
         text = qq_format.prepare_for_qq(str(result.get("text") or ""))
         if not text:
             text = str(result.get("error") or "").strip()
-        duration = time.time() - self._runs.get(umo, {}).get("started", time.time())
+        run = self._runs.get(umo) or {}
+        run["ok"] = bool(result.get("ok"))
+        duration = time.time() - run.get("started", time.time())
         elapsed = qq_format.format_duration(duration)
+        steps = int(run.get("steps") or 0)
+        files = [str(item) for item in (run.get("files") or [])]
+        meta = []
+        if steps:
+            meta.append(f"{steps} 步")
+        if files:
+            meta.append(f"改动 {len(files)} 个文件")
+        suffix = (" · " + " · ".join(meta)) if meta else ""
 
         prefix = "⚠️ 全盘放行 · " if full else ""
         if result.get("ok"):
-            header = f"{prefix}✅ 完成（{elapsed}）"
+            header = f"{prefix}✅ 完成（{elapsed}{suffix}）"
             if result.get("restarted"):
                 header += "\n（原会话丢失，已开新会话）"
             reason = result.get("reason") or {}
             if isinstance(reason, dict) and reason.get("kind") == "length":
                 header += "\n（达到长度上限）"
         else:
-            header = f"{prefix}❌ 没跑完（{elapsed}）"
+            header = f"{prefix}❌ 没跑完（{elapsed}{suffix}）"
             detail = text or qq_format.trim_one_line(str(result.get("stderr") or ""), 300)
             text = detail or "没有拿到输出。"
             if "MISSING_CREDENTIAL" in str(result.get("stderr") or ""):
@@ -543,6 +729,10 @@ class DshRemote(Star):
                     "DSH 没拿到 DeepSeek 凭据：把插件配置 auth_mode 改成 api_key 并填 api_key，"
                     "或确认 DSH 里已保存 key。"
                 )
+        if files:
+            shown = "\n".join(f"· {Path(item).name}" for item in files[:3])
+            more = f"\n…还有 {len(files) - 3} 个" if len(files) > 3 else ""
+            header += f"\n📝 改动：{shown}{more}"
 
         limit = max(200, self._cfg_int("max_chars_per_message", 1000))
         file_threshold = max(limit, self._cfg_int("send_file_over_chars", 3000))
@@ -597,6 +787,10 @@ class DshRemote(Star):
             if run.get("pid"):
                 bits.append(f"，pid {run['pid']}")
             lines.append("".join(bits) + "）")
+            steps = int(run.get("steps") or 0)
+            last = run.get("last_tool") or ""
+            if steps or last:
+                lines.append(f"🔧 {steps} 步" + (f"，最近：{last}" if last else ""))
             if run.get("full"):
                 lines.append("⚠️ 本次是全盘放行")
         else:

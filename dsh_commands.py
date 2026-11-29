@@ -9,6 +9,7 @@ from dataclasses import dataclass
 
 _HELP_WORDS = {"help", "帮助", "?", "？"}
 _STATUS_WORDS = {"status", "状态", "进度"}
+_TASKS_WORDS = {"tasks", "任务", "任务列表", "历史"}
 _STOP_WORDS = {"stop", "停止", "停", "取消"}
 _LOG_WORDS = {"log", "日志", "输出"}
 _WORKSPACE_WORDS = {"workspace", "工作区", "cwd", "目录"}
@@ -42,6 +43,8 @@ def parse_command(rest: str) -> Command:
         return Command("help")
     if text.lower() in _STATUS_WORDS:
         return Command("status")
+    if text.lower() in _TASKS_WORDS:
+        return Command("tasks")
     if text.lower() in _STOP_WORDS:
         return Command("stop")
     if text.lower() in _LOG_WORDS:

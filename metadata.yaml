@@ -1,7 +1,7 @@
 name: astrbot_plugin_dsh_remote
 display_name: DSH 远程控制
 desc: 从 QQ 遥控本机 DeepSeek Harness 执行任务。发 /dsh 任务即可，默认只能写工作区，/dsh --full 单次放行全盘，支持续聊、进度、终止与超时。
-version: 1.0.0
+version: 1.1.0
 author: EsHEX6227
 license: MIT
 repo: https://github.com/EsHEX6227/astrbot_plugin_dsh_remote

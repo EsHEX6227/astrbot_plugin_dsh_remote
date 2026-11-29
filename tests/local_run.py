@@ -16,14 +16,17 @@ from __future__ import annotations
 import asyncio
 import importlib
 import os
+import shutil
 import sys
 import tempfile
 import time
 from pathlib import Path
 
 PLUGIN_DIR = Path(__file__).resolve().parent.parent
-# Keep the harness out of the live AstrBot data dir.
+# Keep the harness out of the live AstrBot data dir, and start from a clean slate.
 TEST_ROOT = Path(tempfile.gettempdir()) / "dsh-remote-astrbot-root"
+if TEST_ROOT.exists():
+    shutil.rmtree(TEST_ROOT, ignore_errors=True)
 TEST_ROOT.mkdir(parents=True, exist_ok=True)
 os.environ.setdefault("ASTRBOT_ROOT", str(TEST_ROOT))
 sys.path.insert(0, str(PLUGIN_DIR.parent))
@@ -55,6 +58,9 @@ class FakeEvent:
     def get_group_id(self) -> str:
         return self._group
 
+    def is_private_chat(self) -> bool:
+        return True
+
     def stop_event(self) -> None:
         self.stopped = True
 
@@ -72,15 +78,18 @@ async def main_async() -> int:
             "workspace": str(workspace),
             "progress": False,
             "allowed_user_ids": [owner],
+            "nlp_mode": "auto",
         },
     )
     sent: list[str] = []
+    files_sent: list[Path] = []
 
     async def fake_send(umo: str, text: str) -> None:
         sent.append(text)
         print(f"[QQ] {text}\n")
 
     async def fake_file(umo: str, path: Path) -> bool:
+        files_sent.append(path)
         print(f"[FILE] {path}\n")
         return True
 
@@ -157,6 +166,21 @@ async def main_async() -> int:
     stopped_msgs = take()
     await asyncio.wait_for(job, timeout=30)
     checks.append(("stop", any("已终止" in m for m in stopped_msgs) and time.monotonic() - started < 20))
+
+    # ---- natural language routing ----
+    probe = workspace / "probe.txt"
+    probe.write_text("hi", encoding="utf-8")
+    files_sent.clear()
+    await bridge.on_natural_message(FakeEvent("把 probe.txt 发我", sender=owner))
+    checks.append(("nl send file", any(p.name == "probe.txt" for p in files_sent)))
+
+    take()
+    await bridge.on_natural_message(FakeEvent("在吗", sender=owner))
+    checks.append(("nl chat passthrough", not sent))
+
+    await bridge.on_natural_message(FakeEvent("帮我数一下这个目录有几个文件", sender=owner))
+    await wait_idle()
+    checks.append(("nl task to dsh", any("完成" in m for m in take())))
 
     for name, ok in checks:
         print(f"{'PASS' if ok else 'FAIL'}  {name}")
